@@ -1,0 +1,301 @@
+"use client"
+
+import { useState } from "react"
+import { Check, Clock, Copy, Edit, Mail, MoreHorizontal, Send, Trash2, X } from "lucide-react"
+import { Avatar, AvatarFallback } from "@/components/ui/avatar"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { useToast } from "@/hooks/use-toast"
+import { useEventStore } from "@/stores/event-store"
+
+type GuestStatus = "pending" | "confirmed" | "declined" | "awaiting_approval" | "pending_approval" | "rejected"
+
+interface Guest {
+  id: string
+  name: string
+  email: string
+  phone: string
+  status: GuestStatus
+}
+
+interface GuestListProps {
+  guests: Guest[]
+  eventId: string
+}
+
+const statusOrder: Record<GuestStatus, number> = {
+  confirmed: 0,
+  pending: 1,
+  awaiting_approval: 2,
+  pending_approval: 2,
+  declined: 3,
+  rejected: 4,
+}
+
+export default function GuestList({ guests, eventId }: GuestListProps) {
+  const [isLoading, setIsLoading] = useState(false)
+  const [sendingInviteId, setSendingInviteId] = useState<string | null>(null)
+  const [filter, setFilter] = useState<"all" | "confirmed" | "pending" | "declined" | "approval">("all")
+  const [searchTerm, setSearchTerm] = useState("")
+  const [editingGuest, setEditingGuest] = useState<Guest | null>(null)
+  const { toast } = useToast()
+  const { updateGuest, updateGuestStatus, removeGuest } = useEventStore()
+
+  const filteredGuests = [...guests]
+    .filter((guest) => {
+      if (filter === "confirmed" && guest.status !== "confirmed") return false
+      if (filter === "pending" && guest.status !== "pending") return false
+      if (filter === "declined" && !["declined", "rejected"].includes(guest.status)) return false
+      if (filter === "approval" && !["awaiting_approval", "pending_approval"].includes(guest.status)) return false
+      if (!searchTerm.trim()) return true
+      const term = searchTerm.toLowerCase()
+      return guest.name.toLowerCase().includes(term) || guest.email.toLowerCase().includes(term) || guest.phone.includes(term)
+    })
+    .sort((a, b) => statusOrder[a.status] - statusOrder[b.status])
+
+  const counts = {
+    confirmed: guests.filter((guest) => guest.status === "confirmed").length,
+    pending: guests.filter((guest) => guest.status === "pending").length,
+    declined: guests.filter((guest) => ["declined", "rejected"].includes(guest.status)).length,
+    approval: guests.filter((guest) => ["awaiting_approval", "pending_approval"].includes(guest.status)).length,
+  }
+
+  const statusText = (status: GuestStatus) => {
+    if (status === "confirmed") return "confirmado"
+    if (status === "pending") return "pendente"
+    if (status === "declined" || status === "rejected") return "recusado"
+    return "aguardando aprovacao"
+  }
+
+  const handleUpdateStatus = async (guestId: string, status: GuestStatus) => {
+    setIsLoading(true)
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      updateGuestStatus(eventId, guestId, status)
+      toast({ title: "Status atualizado", description: `Convidado marcado como ${statusText(status)}.` })
+    } catch (error) {
+      toast({ title: "Erro ao atualizar status", description: "Tente novamente em instantes.", variant: "destructive" })
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  const handleRemoveGuest = async (guest: Guest) => {
+    setIsLoading(true)
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      removeGuest(eventId, guest.id)
+      toast({ title: "Convidado removido", description: `${guest.name} saiu da lista deste evento.` })
+    } catch (error) {
+      toast({ title: "Erro ao remover convidado", description: "Tente novamente em instantes.", variant: "destructive" })
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  const copyInviteLink = async (guest: Guest) => {
+    let url = `${window.location.origin}/confirm-invitation/${eventId}/${guest.id}`
+
+    try {
+      const response = await fetch(`/api/guests/${guest.id}/confirmation-link`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ eventId }),
+      })
+      const data = await response.json().catch(() => null)
+      if (response.ok && data?.url) url = data.url
+    } catch (error) {
+      // Demo/local keeps the deterministic local URL.
+    }
+
+    await navigator.clipboard.writeText(url)
+    toast({ title: "Link copiado", description: "O link individual do convite foi copiado." })
+  }
+
+  const sendInvite = async (guest: Guest) => {
+    setSendingInviteId(guest.id)
+    try {
+      const response = await fetch(`/api/guests/${guest.id}/send-invite`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ eventId }),
+      })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(data?.error || "Envio indisponivel")
+      toast({ title: "Convite enviado", description: `Convite enviado para ${guest.email}.` })
+    } catch (error) {
+      toast({
+        title: "Envio real indisponivel",
+        description: "Configure Supabase/Resend para enviar por email. O link individual pode ser copiado agora.",
+        variant: "destructive",
+      })
+    } finally {
+      setSendingInviteId(null)
+    }
+  }
+
+  const sendAllPending = async () => {
+    const pendingGuests = guests.filter((guest) => guest.status === "pending")
+    if (pendingGuests.length === 0) {
+      toast({ title: "Nenhum convidado pendente", description: "Todos os convidados ja foram tratados." })
+      return
+    }
+
+    setIsLoading(true)
+    try {
+      const response = await fetch(`/api/events/${eventId}/send-invites`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestIds: pendingGuests.map((guest) => guest.id) }),
+      })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(data?.error || "Envio indisponivel")
+      toast({ title: "Convites processados", description: `${pendingGuests.length} convite(s) processado(s).` })
+    } catch (error) {
+      toast({
+        title: "Envio real indisponivel",
+        description: "Configure Supabase/Resend para envio em lote. Os links individuais continuam disponiveis.",
+        variant: "destructive",
+      })
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  const saveGuest = () => {
+    if (!editingGuest) return
+    if (!editingGuest.name.trim() || !editingGuest.email.trim()) {
+      toast({ title: "Dados incompletos", description: "Nome e email sao obrigatorios.", variant: "destructive" })
+      return
+    }
+    updateGuest(eventId, editingGuest.id, editingGuest)
+    setEditingGuest(null)
+    toast({ title: "Convidado atualizado", description: "Os dados do convidado foram salvos." })
+  }
+
+  const avatar = (name: string) => {
+    const initials = name
+      .split(" ")
+      .map((part) => part[0])
+      .join("")
+      .toUpperCase()
+      .slice(0, 2)
+    return (
+      <Avatar>
+        <AvatarFallback className="bg-emerald-100 text-emerald-800">{initials}</AvatarFallback>
+      </Avatar>
+    )
+  }
+
+  const statusBadge = (status: GuestStatus) => {
+    if (status === "confirmed") {
+      return <Badge variant="outline" className="bg-emerald-100 text-emerald-800 border-emerald-200"><Check className="mr-1 h-3 w-3" /> Confirmado</Badge>
+    }
+    if (status === "pending") {
+      return <Badge variant="outline" className="bg-amber-100 text-amber-800 border-amber-200"><Clock className="mr-1 h-3 w-3" /> Pendente</Badge>
+    }
+    if (status === "declined" || status === "rejected") {
+      return <Badge variant="outline" className="bg-red-100 text-red-800 border-red-200"><X className="mr-1 h-3 w-3" /> Recusado</Badge>
+    }
+    return <Badge variant="outline" className="bg-blue-100 text-blue-800 border-blue-200"><Clock className="mr-1 h-3 w-3" /> Aguardando aprovacao</Badge>
+  }
+
+  if (guests.length === 0) {
+    return (
+      <div className="py-8 text-center">
+        <p className="mb-2 text-gray-500">Nenhum convidado adicionado</p>
+        <p className="text-sm text-gray-400">Adicione convidados para comecar o controle de RSVP.</p>
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap gap-2">
+          <Button variant={filter === "all" ? "default" : "outline"} size="sm" onClick={() => setFilter("all")}>Todos ({guests.length})</Button>
+          <Button variant={filter === "confirmed" ? "default" : "outline"} size="sm" onClick={() => setFilter("confirmed")}>Confirmados ({counts.confirmed})</Button>
+          <Button variant={filter === "pending" ? "default" : "outline"} size="sm" onClick={() => setFilter("pending")}>Pendentes ({counts.pending})</Button>
+          <Button variant={filter === "approval" ? "default" : "outline"} size="sm" onClick={() => setFilter("approval")}>Aprovar ({counts.approval})</Button>
+          <Button variant={filter === "declined" ? "default" : "outline"} size="sm" onClick={() => setFilter("declined")}>Recusados ({counts.declined})</Button>
+        </div>
+        {counts.pending > 0 ? (
+          <Button size="sm" variant="outline" onClick={sendAllPending} disabled={isLoading}>
+            <Mail className="mr-2 h-4 w-4" /> Enviar convites ({counts.pending})
+          </Button>
+        ) : null}
+      </div>
+
+      <Input placeholder="Buscar por nome, email ou telefone..." value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} className="max-w-sm" />
+
+      <div className="overflow-x-auto rounded-md border">
+        <table className="w-full border-collapse bg-white">
+          <thead>
+            <tr className="border-b bg-slate-50 text-left">
+              <th className="p-3 font-medium">Convidado</th>
+              <th className="p-3 font-medium">Contato</th>
+              <th className="p-3 font-medium">Status</th>
+              <th className="p-3 text-right font-medium">Acoes</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filteredGuests.map((guest) => (
+              <tr key={guest.id} className="border-b last:border-0">
+                <td className="p-3">
+                  <div className="flex items-center gap-3">{avatar(guest.name)}<span className="font-medium">{guest.name}</span></div>
+                </td>
+                <td className="p-3 text-sm text-slate-600">
+                  <div>{guest.email}</div>
+                  <div>{guest.phone}</div>
+                </td>
+                <td className="p-3">{statusBadge(guest.status)}</td>
+                <td className="p-3 text-right">
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button variant="ghost" size="sm" disabled={isLoading}>
+                        <MoreHorizontal className="h-4 w-4" />
+                        <span className="sr-only">Abrir menu</span>
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem onClick={() => handleUpdateStatus(guest.id, "confirmed")}><Check className="mr-2 h-4 w-4 text-emerald-600" /> Marcar confirmado</DropdownMenuItem>
+                      <DropdownMenuItem onClick={() => handleUpdateStatus(guest.id, "pending")}><Clock className="mr-2 h-4 w-4 text-amber-600" /> Marcar pendente</DropdownMenuItem>
+                      <DropdownMenuItem onClick={() => handleUpdateStatus(guest.id, "declined")}><X className="mr-2 h-4 w-4 text-red-600" /> Marcar recusado</DropdownMenuItem>
+                      <DropdownMenuItem onClick={() => setEditingGuest(guest)}><Edit className="mr-2 h-4 w-4" /> Editar convidado</DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem onClick={() => sendInvite(guest)} disabled={sendingInviteId === guest.id}><Send className="mr-2 h-4 w-4" /> {sendingInviteId === guest.id ? "Enviando..." : "Enviar por email"}</DropdownMenuItem>
+                      <DropdownMenuItem onClick={() => copyInviteLink(guest)}><Copy className="mr-2 h-4 w-4" /> Copiar link</DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem className="text-red-600" onClick={() => handleRemoveGuest(guest)}><Trash2 className="mr-2 h-4 w-4" /> Remover</DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <Dialog open={!!editingGuest} onOpenChange={(open) => !open && setEditingGuest(null)}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>Editar convidado</DialogTitle></DialogHeader>
+          {editingGuest ? (
+            <div className="space-y-4 py-2">
+              <div className="space-y-2"><Label>Nome</Label><Input value={editingGuest.name} onChange={(event) => setEditingGuest({ ...editingGuest, name: event.target.value })} /></div>
+              <div className="space-y-2"><Label>Email</Label><Input value={editingGuest.email} onChange={(event) => setEditingGuest({ ...editingGuest, email: event.target.value })} /></div>
+              <div className="space-y-2"><Label>Telefone</Label><Input value={editingGuest.phone} onChange={(event) => setEditingGuest({ ...editingGuest, phone: event.target.value })} /></div>
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditingGuest(null)}>Cancelar</Button>
+            <Button onClick={saveGuest} className="bg-emerald-600 hover:bg-emerald-700">Salvar</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}
